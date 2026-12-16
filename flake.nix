@@ -1,7 +1,7 @@
 {
   description = "eoscam - use a Canon EOS camera as a webcam via v4l2loopback";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
   outputs =
     { self, nixpkgs }:
