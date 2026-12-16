@@ -8,6 +8,6 @@ license = "MIT"
 [dependencies]
 gphoto2 = "3.4.1"
 libc = "0.2.190"
-nix = { version = "0.31.3", features = ["ioctl"] }
+nix = { version = "0.32.0", features = ["ioctl"] }
 signal-hook = "0.4.5"
 zune-jpeg = "0.5.15"
