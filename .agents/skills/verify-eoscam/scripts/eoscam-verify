@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+# Drive a locally built eoscam against the machine's real v4l2loopback device
+# and capture proof. Run `eoscam-verify help` for usage.
+set -euo pipefail
+
+REPO=$(cd "$(dirname "$(readlink -f "$0")")/../../../.." && pwd)
+NAME=${EOSCAM_VERIFY_NAME:-EOS Webcam}
+EVIDENCE_ROOT=${EOSCAM_VERIFY_EVIDENCE:-${XDG_STATE_HOME:-$HOME/.local/state}/verify-eoscam/runs}
+STATE=${XDG_RUNTIME_DIR:-/tmp}/verify-eoscam
+SERVICE=eoscam.service
+CANON_VENDOR=04a9
+
+die() { echo "eoscam-verify: $*" >&2; exit 1; }
+say() { echo "$*"; }
+
+usage() {
+  cat <<'EOF'
+Usage: eoscam-verify <command> [args]
+
+  doctor                    read-only: is this machine worth driving?
+  build                     build target/debug/eoscam (skip with EOSCAM_BIN=path)
+  launch [-- EOSCAM_ARGS]   stop the user's eoscam service, start our build in the
+                            background, wait for "writing to /dev/videoN"
+                            (default args: --name "EOS Webcam")
+  log                       print the active run's eoscam log
+  wait-log REGEX [SECS]     block until the active run's log matches REGEX
+  grab [LABEL] [FRAMES]     capture FRAMES (default 5) frames from the device as a
+                            consumer would; writes LABEL.{yuyv,png,json,v4l2.txt}
+  run-cli LABEL [SECS] -- ARGS
+                            run the binary in the foreground with ARGS, SIGTERM it
+                            after SECS (default 3) if still running, record
+                            stdout/stderr/exit code as LABEL.* (in the active
+                            run's dir, else a new <ts>-cli-LABEL dir)
+  stop [TERM|INT]           signal our eoscam, wait for it to exit, record exit code
+  cleanup                   stop our eoscam if still running, restart the user's
+                            service if launch stopped it, drop runtime state.
+                            Evidence is kept.
+  evidence                  print the active (or last) run's evidence directory
+
+Env: EOSCAM_BIN (binary to drive), EOSCAM_VERIFY_NAME (card label),
+     EOSCAM_VERIFY_EVIDENCE (evidence root).
+EOF
+}
+
+# ---------- helpers ----------
+
+device_for_name() {
+  local d
+  for d in /sys/class/video4linux/*; do
+    [[ -r $d/name ]] || continue
+    if [[ $(<"$d/name") == "$NAME" ]]; then echo "/dev/$(basename "$d")"; return 0; fi
+  done
+  return 1
+}
+
+# PIDs (other than ourselves) that hold the device open.
+device_holders() {
+  local dev=$1 p
+  for p in /proc/[0-9]*; do
+    if ls -l "$p/fd" 2>/dev/null | grep -q -- "-> $dev\$"; then basename "$p"; fi
+  done
+}
+
+service_pid() { systemctl --user show -p MainPID --value "$SERVICE" 2>/dev/null || echo 0; }
+service_active() { systemctl --user is-active --quiet "$SERVICE"; }
+
+canon_usb() {
+  local d
+  for d in /sys/bus/usb/devices/*; do
+    [[ -r $d/idVendor && $(<"$d/idVendor") == "$CANON_VENDOR" ]] || continue
+    echo "$(basename "$d") $(cat "$d/product" 2>/dev/null || echo '?')"
+  done
+}
+
+binary() { echo "${EOSCAM_BIN:-$REPO/target/debug/eoscam}"; }
+
+# Run consumer tools (v4l2-ctl, ffmpeg) from PATH or from nixpkgs.
+with_tools() {
+  if command -v v4l2-ctl >/dev/null && command -v ffmpeg >/dev/null; then
+    "$@"
+  else
+    nix shell nixpkgs#v4l-utils nixpkgs#ffmpeg-headless -c "$@"
+  fi
+}
+
+active() { [[ -f $STATE/run ]]; }
+need_active() { active || die "no active run (run: eoscam-verify launch)"; }
+run_id() { cat "$STATE/run"; }
+run_dir() { echo "$EVIDENCE_ROOT/$(run_id)"; }
+
+# PID is alive and still the binary we launched (guards against PID reuse).
+ours_alive() {
+  local pid=$1 exe=$2
+  [[ -n $pid && -d /proc/$pid ]] && [[ $(readlink "/proc/$pid/exe" 2>/dev/null) == "$(readlink -f "$exe")" ]]
+}
+
+# ---------- commands ----------
+
+cmd_doctor() {
+  local ok=1 dev bin
+  say "repo:     $REPO ($(git -C "$REPO" rev-parse --short HEAD 2>/dev/null)$(git -C "$REPO" diff --quiet 2>/dev/null || echo ', dirty'))"
+  if grep -q '^v4l2loopback ' /proc/modules; then
+    say "module:   v4l2loopback loaded (exclusive_caps=$(cut -d, -f1 /sys/module/v4l2loopback/parameters/exclusive_caps 2>/dev/null))"
+  else
+    say "module:   v4l2loopback NOT loaded"; ok=0
+  fi
+  if dev=$(device_for_name); then
+    say "device:   $dev named '$NAME'"
+    [[ -r $dev && -w $dev ]] && say "access:   rw ok" || { say "access:   NO rw on $dev (need video group / uaccess)"; ok=0; }
+    local holders others=() spid p
+    holders=$(device_holders "$dev" | tr '\n' ' ')
+    spid=$(service_pid)
+    for p in $holders; do
+      if [[ $p == "$spid" ]]; then continue; fi
+      if active && [[ $p == "$(cat "$STATE/pid" 2>/dev/null)" ]]; then continue; fi
+      others+=("$p:$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | cut -c1-80)")
+    done
+    say "holders:  ${holders:-none} (service MainPID=$spid)"
+    if ((${#others[@]})); then
+      say "CONSUMERS: ${others[*]}"
+      say "          another app is using the webcam; launch will refuse"; ok=0
+    fi
+  else
+    say "device:   no /sys/class/video4linux/*/name == '$NAME'"; ok=0
+  fi
+  if service_active; then say "service:  $SERVICE active (pid $(service_pid))"
+  else say "service:  $SERVICE inactive"; fi
+  local cam; cam=$(canon_usb)
+  say "camera:   ${cam:-no Canon (04a9) USB device attached}"
+  bin=$(binary)
+  if [[ -x $bin ]]; then
+    local stale=""
+    [[ -z ${EOSCAM_BIN:-} && -n $(find "$REPO/src" "$REPO/Cargo.toml" "$REPO/Cargo.lock" -newer "$bin" 2>/dev/null | head -1) ]] && stale=" (STALE: sources newer, run build)"
+    say "binary:   $bin$stale"
+  else
+    say "binary:   $bin missing (run: eoscam-verify build)"
+  fi
+  if active; then
+    local pid; pid=$(cat "$STATE/pid" 2>/dev/null || true)
+    if ours_alive "$pid" "$(cat "$STATE/bin")"; then
+      say "run:      ACTIVE $(run_id), our eoscam pid $pid, evidence $(run_dir)"
+    else
+      say "run:      ACTIVE $(run_id) but our eoscam is gone (pid $pid); run cleanup"
+    fi
+    [[ $(cat "$STATE/service_was_active") == 1 ]] && ! service_active && say "          user service is stopped by this run; cleanup restarts it"
+  else
+    say "run:      none"
+  fi
+  ((ok)) && say "verdict:  OK" || { say "verdict:  NOT READY"; return 1; }
+}
+
+cmd_build() {
+  if command -v cargo >/dev/null && pkg-config --exists libgphoto2 2>/dev/null; then
+    (cd "$REPO" && cargo build --locked)
+  else
+    (cd "$REPO" && devenv shell -- cargo build --locked)
+  fi
+  say "built $REPO/target/debug/eoscam"
+}
+
+cmd_launch() {
+  [[ ${1:-} == -- ]] && shift
+  local args=("$@")
+  ((${#args[@]})) || args=(--name "$NAME")
+  active && die "a run is already active ($(run_id)); run cleanup first"
+  local bin; bin=$(binary)
+  [[ -x $bin ]] || die "$bin missing; run: eoscam-verify build"
+  local dev; dev=$(device_for_name) || die "no v4l2loopback device named '$NAME'"
+  local spid p; spid=$(service_pid)
+  for p in $(device_holders "$dev"); do
+    [[ $p == "$spid" ]] && continue
+    die "pid $p ($(tr '\0' ' ' <"/proc/$p/cmdline" | cut -c1-80)) holds $dev; refusing to disturb a live webcam consumer"
+  done
+
+  local id; id=$(date +%Y%m%d-%H%M%S)
+  local dir="$EVIDENCE_ROOT/$id"
+  mkdir -p "$dir" "$STATE"
+  echo "$id" >"$STATE/run"
+  readlink -f "$bin" >"$STATE/bin"
+  if service_active; then echo 1; else echo 0; fi >"$STATE/service_was_active"
+  {
+    echo "run:     $id"
+    echo "commit:  $(git -C "$REPO" rev-parse HEAD) $(git -C "$REPO" diff --quiet || echo dirty)"
+    echo "binary:  $(readlink -f "$bin") (mtime $(stat -c %y "$bin"))"
+    echo "args:    ${args[*]}"
+    echo "device:  $dev"
+    echo "camera:  $(canon_usb || true)"
+    echo "service_was_active: $(cat "$STATE/service_was_active")"
+  } >"$dir/run.txt"
+
+  if [[ $(cat "$STATE/service_was_active") == 1 ]]; then
+    say "stopping user $SERVICE (cleanup restarts it)"
+    systemctl --user stop "$SERVICE"
+  fi
+
+  # Wrapper records the exit code; eoscam's own pid goes to $STATE/pid.
+  setsid bash -c '"$@" & echo $! >"'"$STATE"'/pid"; wait $!; echo $? >"'"$dir"'/exit_code"' \
+    _ "$bin" "${args[@]}" >"$dir/eoscam.log" 2>&1 </dev/null &
+  echo $! >"$STATE/wrapper_pid"
+
+  local i
+  for i in $(seq 1 100); do
+    if grep -q '^writing to /dev/' "$dir/eoscam.log" 2>/dev/null; then
+      say "ready: $(grep -m1 '^writing to' "$dir/eoscam.log")"
+      say "run:      $id"
+      say "evidence: $dir"
+      return 0
+    fi
+    [[ -f $dir/exit_code ]] && { cat "$dir/eoscam.log"; die "eoscam exited ($(cat "$dir/exit_code")) before it was ready; run cleanup"; }
+    sleep 0.2
+  done
+  cat "$dir/eoscam.log"
+  say "NOT READY after 20s (no 'writing to' line). eoscam still running; inspect the log, then run cleanup"
+  return 1
+}
+
+cmd_log() { need_active; cat "$(run_dir)/eoscam.log"; }
+
+cmd_wait_log() {
+  need_active
+  local re=$1 secs=${2:-15} i
+  for i in $(seq 1 $((secs * 5))); do
+    if grep -Eq -- "$re" "$(run_dir)/eoscam.log"; then grep -E -- "$re" "$(run_dir)/eoscam.log"; return 0; fi
+    sleep 0.2
+  done
+  die "log did not match /$re/ within ${secs}s"
+}
+
+cmd_grab() {
+  need_active
+  local label=${1:-grab} n=${2:-5} dir dev
+  dir=$(run_dir)
+  dev=$(device_for_name) || die "device '$NAME' vanished"
+  with_tools bash -c '
+    set -e
+    dev=$1 dir=$2 label=$3 n=$4
+    v4l2-ctl -d "$dev" --all >"$dir/$label.v4l2.txt" 2>&1 || true
+    start=$(date +%s.%N)
+    v4l2-ctl -d "$dev" --stream-mmap --stream-count="$n" --stream-to="$dir/$label.yuyv" \
+      >"$dir/$label.stream.txt" 2>&1
+    end=$(date +%s.%N)
+    echo "$start $end" >"$dir/$label.time"
+    wh=$(awk -F"[:/ \t]+" "/Width\\/Height/ {print \$4\"x\"\$5; exit}" "$dir/$label.v4l2.txt")
+    ffmpeg -loglevel error -y -f rawvideo -pix_fmt yuyv422 -s "$wh" -i "$dir/$label.yuyv" \
+      -frames:v 1 -update 1 "$dir/$label.png"
+    echo "$wh" >"$dir/$label.size"
+  ' _ "$dev" "$dir" "$label" "$n" || die "capture from $dev failed (see $dir/$label.stream.txt); is eoscam writing?"
+  python3 -I - "$dir" "$label" "$n" <<'PY'
+import json, sys, pathlib
+d, label, n = pathlib.Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+w, h = map(int, (d / f"{label}.size").read_text().split("x"))
+data = (d / f"{label}.yuyv").read_bytes()
+fsz = w * h * 2
+frames = [data[i:i + fsz] for i in range(0, len(data) - fsz + 1, fsz)]
+start, end = map(float, (d / f"{label}.time").read_text().split())
+def stats(f):
+    y = f[0::2]
+    black = sum(1 for i in range(0, len(f), 4) if f[i:i + 4] == b"\x10\x80\x10\x80")
+    return {"mean_y": round(sum(y) / len(y), 2), "min_y": min(y), "max_y": max(y),
+            "black_macropixel_ratio": round(black / (len(f) // 4), 4)}
+per = [stats(f) for f in frames]
+out = {"label": label, "size": f"{w}x{h}", "frames_requested": n, "frames_captured": len(frames),
+       "bytes": len(data), "seconds": round(end - start, 2),
+       "all_black": all(p["black_macropixel_ratio"] == 1.0 for p in per), "frames": per}
+(d / f"{label}.json").write_text(json.dumps(out, indent=2) + "\n")
+print(json.dumps({k: v for k, v in out.items() if k != "frames"}))
+PY
+  say "artifacts: $dir/$label.{png,yuyv,json,v4l2.txt,stream.txt}"
+}
+
+cmd_run_cli() {
+  local label=$1; shift
+  local secs=3
+  [[ ${1:-} =~ ^[0-9]+$ ]] && { secs=$1; shift; }
+  [[ ${1:-} == -- ]] && shift
+  local bin dir code
+  bin=$(binary)
+  [[ -x $bin ]] || die "$bin missing; run: eoscam-verify build"
+  if active; then dir=$(run_dir); else
+    dir="$EVIDENCE_ROOT/$(date +%Y%m%d-%H%M%S)-cli-$label"; mkdir -p "$dir"; echo "$dir" >"$EVIDENCE_ROOT/.last"
+  fi
+  printf '%q ' "$bin" "$@" >"$dir/$label.cmd"; echo >>"$dir/$label.cmd"
+  set +e
+  timeout -s TERM --preserve-status "$secs" "$bin" "$@" >"$dir/$label.stdout" 2>"$dir/$label.stderr" </dev/null
+  code=$?
+  set -e
+  echo "$code" >"$dir/$label.exit"
+  say "exit=$code"
+  say "--- stdout"; cat "$dir/$label.stdout"
+  say "--- stderr"; cat "$dir/$label.stderr"
+  say "artifacts: $dir/$label.{cmd,stdout,stderr,exit}"
+}
+
+cmd_stop() {
+  need_active
+  local sig=${1:-TERM} pid dir i
+  pid=$(cat "$STATE/pid"); dir=$(run_dir)
+  ours_alive "$pid" "$(cat "$STATE/bin")" || die "our eoscam (pid $pid) is not running"
+  kill "-$sig" "$pid"
+  for i in $(seq 1 50); do
+    [[ -f $dir/exit_code ]] && break
+    sleep 0.1
+  done
+  [[ -f $dir/exit_code ]] || die "eoscam did not exit within 5s of SIG$sig"
+  echo "SIG$sig" >"$dir/stop_signal"
+  say "eoscam exited with $(cat "$dir/exit_code") after SIG$sig; last log line: $(tail -1 "$dir/eoscam.log")"
+}
+
+cmd_cleanup() {
+  if ! active; then say "no active run"; return 0; fi
+  local dir pid wpid
+  dir=$(run_dir); pid=$(cat "$STATE/pid" 2>/dev/null || true); wpid=$(cat "$STATE/wrapper_pid" 2>/dev/null || true)
+  if ours_alive "$pid" "$(cat "$STATE/bin")"; then
+    kill -TERM "$pid"; sleep 1
+    ours_alive "$pid" "$(cat "$STATE/bin")" && kill -KILL "$pid"
+    say "stopped our eoscam (pid $pid)"
+  fi
+  # wrapper is a bash running our inline script; only signal it if it still is.
+  if [[ -n $wpid && -d /proc/$wpid ]] && tr '\0' ' ' <"/proc/$wpid/cmdline" | grep -q 'wait \$!'; then
+    kill "$wpid" 2>/dev/null || true
+  fi
+  if [[ $(cat "$STATE/service_was_active" 2>/dev/null) == 1 ]]; then
+    systemctl --user start "$SERVICE"
+    sleep 1
+    service_active && say "restarted user $SERVICE (pid $(service_pid))" || say "WARNING: $SERVICE failed to restart; check journalctl --user -u eoscam"
+  fi
+  echo "$dir" >"$EVIDENCE_ROOT/.last"
+  rm -rf "$STATE"
+  say "evidence kept: $dir"
+  ls -1 "$dir"
+}
+
+cmd_evidence() {
+  if active; then run_dir; elif [[ -f $EVIDENCE_ROOT/.last ]]; then cat "$EVIDENCE_ROOT/.last"; else die "no runs yet"; fi
+}
+
+cmd=${1:-help}; shift || true
+case $cmd in
+  doctor) cmd_doctor ;;
+  build) cmd_build ;;
+  launch) cmd_launch "$@" ;;
+  log) cmd_log ;;
+  wait-log) cmd_wait_log "$@" ;;
+  grab) cmd_grab "$@" ;;
+  run-cli) cmd_run_cli "$@" ;;
+  stop) cmd_stop "$@" ;;
+  cleanup) cmd_cleanup ;;
+  evidence) cmd_evidence ;;
+  help | -h | --help) usage ;;
+  *) usage; exit 2 ;;
+esac
